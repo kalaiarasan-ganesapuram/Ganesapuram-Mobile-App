@@ -19,6 +19,8 @@ export interface MemberProfile {
   location: string | null;
   contentVersionId: string | null;
   type?: string | null;
+  // Unlocks the Blue Moon admin tab. The server re-checks it on every admin call.
+  isBlueMoonAdmin?: boolean;
 }
 
 interface AuthContextType {

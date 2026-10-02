@@ -1,121 +1,205 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import {
-  View, Text, StyleSheet, ScrollView, TouchableOpacity, TextInput,
+  View, Text, StyleSheet, ScrollView, TouchableOpacity,
   ActivityIndicator, RefreshControl, KeyboardAvoidingView, Platform,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
-import { useToast } from '../context/ToastContext';
 import ScreenHeader from '../components/ScreenHeader';
-import { ACCENT, SPACING, RADIUS, TYPE, FONT_FAMILY } from '../theme';
-import { fetchEvents, fetchTrip, registerTripMember, logError } from '../api';
+import { ACCENT, SPACING, RADIUS, TYPE } from '../theme';
+import {
+  fetchActiveTrips, fetchAdminTrips, fetchBlueMoonTrip, logError,
+  type BlueMoonTrip, type RosterEntry, type Collection,
+} from '../api';
+import TripTab from './bluemoon/TripTab';
+import NewBookingTab from './bluemoon/NewBookingTab';
+import MyBookingsTab from './bluemoon/MyBookingsTab';
+import AdminTab from './bluemoon/AdminTab';
+import { Sheet } from './bluemoon/sheets';
+import { formatDate } from './bluemoon/shared';
 
-interface TripSummary { id: string; name: string; date: string | null; destination: string | null }
-interface TripDetail {
-  id: string; name: string; date: string | null; destination: string | null;
-  departureTime: string | null; returnTime: string | null;
-  totalSeats: number | null; registrations: number; accepted: number;
-  rejected: number; seatsLeft: number | null;
-}
+interface TripSummary { id: string; name: string; date?: string | null; destination?: string | null; isActive?: boolean }
+type Tab = 'trip' | 'book' | 'mine' | 'admin';
 
-function formatWhen(iso: string | null) {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
-}
+// One line under the tab bar saying what this tab is for.
+const HELP: Record<Tab, string> = {
+  trip: 'பயண விவரம், கட்டணம் மற்றும் இருக்கைகள்',
+  book: 'இருக்கை பதிவு செய்ய கீழே உள்ள படிகளை நிரப்பவும்',
+  mine: 'நீங்கள் பதிவு செய்த டிக்கெட்டுகளின் நிலை மற்றும் கட்டணம்',
+  admin: 'பதிவுகளை ஏற்கவும், கட்டணம் பதிவு செய்யவும், பயணங்களை அமைக்கவும்',
+};
 
+// Blue Moon Holiday and Tourism.
+//   பயணம்          — what the trip is and what it costs
+//   புதிய டிக்கெட்   — book a seat, step by step
+//   என் டிக்கெட்    — every ticket the member's household booked, with its status
+//   நிர்வாகம்       — admin desk and trip setup (IsBlueMoonAdmin__c only)
 export default function TripsScreen({ navigation }: any) {
   const { theme } = useTheme();
-  const { member } = useAuth();
-  const { showToast } = useToast();
+  const { member, isLoggedIn, refreshMember } = useAuth();
+  // The server reports admin rights with every trip it returns; a session
+  // restored from before the flag existed would otherwise hide the admin tab.
+  const [serverAdmin, setServerAdmin] = useState(false);
+  const isAdmin = isLoggedIn && (member?.isBlueMoonAdmin === true || serverAdmin);
 
-  const [trips, setTrips] = useState<TripSummary[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<TripDetail | null>(null);
+  // Pick up admin rights (or their removal) granted since this session began.
+  useEffect(() => { if (isLoggedIn) refreshMember().catch(() => {}); }, [isLoggedIn]);
+
+  const [tab, setTab] = useState<Tab>('trip');
+  const [activeTrips, setActiveTrips] = useState<TripSummary[]>([]);
+  const [allTrips, setAllTrips] = useState<TripSummary[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [picking, setPicking] = useState(false);
+  const [trip, setTrip] = useState<BlueMoonTrip | null>(null);
+  const [roster, setRoster] = useState<RosterEntry[]>([]);
+  const [collection, setCollection] = useState<Collection | null>(null);
+  const [viewerAge, setViewerAge] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [error, setError] = useState('');
 
-  const [name, setName] = useState(member?.name ?? '');
-  const [mobile, setMobile] = useState(member?.phone ?? '');
-  const [email, setEmail] = useState(member?.email ?? '');
-  const [submitting, setSubmitting] = useState(false);
-  const [done, setDone] = useState(false);
+  // Customers only ever see trips an admin has opened; the admin tab also
+  // lists closed trips so their bookings and payments stay manageable.
+  const choices = tab === 'admin' ? allTrips : activeTrips;
 
   const loadTrips = useCallback(async () => {
     setError('');
     try {
-      const data = await fetchEvents(true);
-      if (data.success) {
-        setTrips(data.events);
-        if (data.events.length && !activeId) setActiveId(data.events[0].id);
-      } else setError('பயணங்கள் கிடைக்கவில்லை');
+      const [active, admin] = await Promise.all([
+        fetchActiveTrips(),
+        isAdmin ? fetchAdminTrips().catch(() => null) : Promise.resolve(null),
+      ]);
+      setActiveTrips(active.trips);
+      if (admin?.success) {
+        setAllTrips(admin.trips.map(t => ({ id: t.id, name: t.name, date: t.date, destination: t.destination, isActive: t.isActive })));
+      }
     } catch (e: any) {
       logError('Trips Load Failed', e?.message || 'Failed to load trips');
       setError('சேவையகத்துடன் இணைப்பு தோல்வி');
     } finally { setLoading(false); }
-  }, [activeId]);
+  }, [isAdmin]);
 
-  useEffect(() => { loadTrips(); }, []);
+  useEffect(() => { loadTrips(); }, [loadTrips]);
 
-  const loadDetail = useCallback(async (id: string) => {
-    setDetailLoading(true);
+  // Keep the selection valid for whichever list the current tab shows.
+  useEffect(() => {
+    if (tab === 'mine') return;
+    if (!choices.length) { setSelectedId(null); setTrip(null); setRoster([]); setCollection(null); return; }
+    if (!selectedId || !choices.some(p => p.id === selectedId)) setSelectedId(choices[0].id);
+  }, [tab, choices, selectedId]);
+
+  const loadDetail = useCallback(async (id: string, quiet = false) => {
+    if (!quiet) setDetailLoading(true);
     try {
-      const data = await fetchTrip(id);
-      if (data.success) setDetail(data.trip);
+      const data = await fetchBlueMoonTrip(id);
+      if (data.success) {
+        setTrip(data.trip);
+        setRoster(data.roster);
+        setCollection(data.collection);
+        setViewerAge(data.viewer?.age ?? null);
+        setServerAdmin(data.viewer?.isAdmin === true);
+      }
     } catch (e: any) {
       logError('Trip Detail Failed', e?.message || `Failed for ${id}`);
     } finally { setDetailLoading(false); }
   }, []);
 
-  useEffect(() => {
-    if (activeId) { setDone(false); loadDetail(activeId); }
-  }, [activeId, loadDetail]);
+  useEffect(() => { if (selectedId) loadDetail(selectedId); }, [selectedId, loadDetail]);
+
+  const reload = useCallback(() => {
+    loadTrips();
+    if (selectedId) loadDetail(selectedId, true);
+    setRefreshKey(k => k + 1);
+  }, [loadTrips, selectedId, loadDetail]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
     await loadTrips();
-    if (activeId) await loadDetail(activeId);
+    if (selectedId) await loadDetail(selectedId, true);
+    setRefreshKey(k => k + 1);
     setRefreshing(false);
-  }, [loadTrips, loadDetail, activeId]);
+  }, [loadTrips, loadDetail, selectedId]);
 
-  const submit = async () => {
-    if (!name.trim()) return showToast('பெயரை உள்ளிடவும்', 'error');
-    if (!/^\d{10}$/.test(mobile.trim())) return showToast('10 இலக்க கைபேசி எண் உள்ளிடவும்', 'error');
-    if (!activeId) return;
-
-    setSubmitting(true);
-    try {
-      const res = await registerTripMember(activeId, {
-        name: name.trim(), mobile: mobile.trim(), email: email.trim() || undefined,
-      });
-      if (res.success) {
-        setDone(true);
-        showToast('பதிவு வெற்றி — ஒப்புதலுக்காக காத்திருக்கிறது', 'success');
-        loadDetail(activeId);
-      } else {
-        showToast(res.message || 'பதிவு தோல்வி', 'error');
-      }
-    } catch (err: any) {
-      const status = err?.response?.status;
-      const message = err?.response?.data?.message;
-      if (status === 409) showToast('இந்த எண் ஏற்கனவே பதிவு செய்யப்பட்டுள்ளது', 'error');
-      else showToast(message || 'பதிவு தோல்வி', 'error');
-      logError('Trip Register Failed', `Status:${status ?? 'N/A'} | ${message ?? err?.message}`);
-    } finally { setSubmitting(false); }
-  };
+  const tabs: { key: Tab; label: string; icon: any }[] = [
+    { key: 'trip', label: 'பயணம்', icon: 'map-outline' },
+    { key: 'book', label: 'புதிய டிக்கெட்', icon: 'add-circle-outline' },
+    ...(isLoggedIn ? [{ key: 'mine' as Tab, label: 'என் டிக்கெட்', icon: 'ticket-outline' }] : []),
+    ...(isAdmin ? [{ key: 'admin' as Tab, label: 'நிர்வாகம்', icon: 'shield-checkmark-outline' }] : []),
+  ];
 
   const s = styles(theme);
-  const full = detail?.seatsLeft === 0;
+  const selected = choices.find(c => c.id === selectedId);
+  const showSelector = tab !== 'mine' && choices.length > 1;
+  const myTickets = roster.filter(r => r.isMine).length;
+
+  const body = () => {
+    if (tab === 'mine') return <MyBookingsTab theme={theme} refreshKey={refreshKey} onBook={() => setTab('book')} />;
+    if (tab === 'admin' && isAdmin) {
+      return (
+        <AdminTab
+          trip={detailLoading ? null : trip}
+          roster={roster}
+          collection={collection}
+          theme={theme}
+          onChanged={reload}
+        />
+      );
+    }
+    if (detailLoading) return <ActivityIndicator color={ACCENT.primary} style={{ marginTop: SPACING.xl }} />;
+    if (!trip) {
+      return (
+        <View style={s.center}>
+          <Ionicons name="bus-outline" size={40} color={theme.textMuted} />
+          <Text style={s.emptyTitle}>தற்போது திறந்த பயணங்கள் இல்லை</Text>
+          <Text style={s.infoText}>புதிய பயணம் அறிவிக்கப்பட்டதும் இங்கே காட்டப்படும்.</Text>
+        </View>
+      );
+    }
+    if (tab === 'book') {
+      return (
+        <NewBookingTab
+          trip={trip}
+          roster={roster}
+          viewerAge={viewerAge}
+          theme={theme}
+          onBooked={reload}
+          onViewTickets={isLoggedIn ? () => setTab('mine') : undefined}
+        />
+      );
+    }
+    return (
+      <TripTab
+        trip={trip}
+        roster={roster}
+        theme={theme}
+        myTickets={isLoggedIn ? myTickets : 0}
+        onBook={() => setTab('book')}
+        onViewTickets={() => setTab('mine')}
+      />
+    );
+  };
 
   return (
     <View style={s.root}>
       <StatusBar style={theme.statusBar} />
       <ScreenHeader title="Blue Moon" onBack={() => navigation.goBack()} />
+
+      <View style={s.tabBar}>
+        {tabs.map(t => {
+          const on = t.key === tab;
+          return (
+            <TouchableOpacity key={t.key} onPress={() => setTab(t.key)} activeOpacity={0.7} style={[s.tab, on && s.tabOn]}>
+              <Ionicons name={t.icon} size={19} color={on ? '#FFFFFF' : theme.textMuted} />
+              <Text style={[s.tabText, on && s.tabTextOn]} numberOfLines={1}>{t.label}</Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+      <Text style={s.help}>{HELP[tab]}</Text>
 
       {loading ? (
         <View style={s.center}><ActivityIndicator color={ACCENT.primary} /></View>
@@ -135,181 +219,79 @@ export default function TripsScreen({ navigation }: any) {
             showsVerticalScrollIndicator={false}
             refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={ACCENT.primary} />}
           >
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pills}>
-              {trips.map(t => {
-                const on = t.id === activeId;
-                return (
-                  <TouchableOpacity
-                    key={t.id}
-                    onPress={() => setActiveId(t.id)}
-                    activeOpacity={0.7}
-                    style={[s.pill, on && s.pillOn]}
-                  >
-                    <Text style={[s.pillText, on && s.pillTextOn]} numberOfLines={1}>{t.name}</Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-
-            {detailLoading ? (
-              <ActivityIndicator color={ACCENT.primary} style={{ marginTop: SPACING.xl }} />
-            ) : detail ? (
-              <>
-                <View style={s.card}>
-                  <Text style={s.tripName}>{detail.name}</Text>
-                  {detail.destination ? (
-                    <View style={s.metaRow}>
-                      <Ionicons name="location-outline" size={14} color={theme.textMuted} />
-                      <Text style={s.metaText}>{detail.destination}</Text>
-                    </View>
-                  ) : null}
-
-                  <View style={s.timeRow}>
-                    {formatWhen(detail.departureTime) ? (
-                      <View style={s.timeBlock}>
-                        <Text style={s.timeLabel}>புறப்பாடு</Text>
-                        <Text style={s.timeValue}>{formatWhen(detail.departureTime)}</Text>
-                      </View>
-                    ) : null}
-                    {formatWhen(detail.returnTime) ? (
-                      <View style={s.timeBlock}>
-                        <Text style={s.timeLabel}>திரும்புதல்</Text>
-                        <Text style={s.timeValue}>{formatWhen(detail.returnTime)}</Text>
-                      </View>
-                    ) : null}
-                  </View>
-
-                  {detail.totalSeats != null && (
-                    <>
-                      <View style={s.barTrack}>
-                        <View style={[s.barFill, {
-                          width: `${Math.min(100, (detail.accepted / Math.max(detail.totalSeats, 1)) * 100)}%`,
-                        }]} />
-                      </View>
-                      <View style={s.statRow}>
-                        <Stat label="மொத்தம்" value={detail.totalSeats} theme={theme} />
-                        <Stat label="உறுதி" value={detail.accepted} theme={theme} tint="#34D399" />
-                        <Stat label="மீதம்" value={detail.seatsLeft ?? 0} theme={theme} tint={ACCENT.primary} />
-                        <Stat label="விண்ணப்பம்" value={detail.registrations} theme={theme} />
-                      </View>
-                    </>
-                  )}
+            {showSelector && selected && (
+              <TouchableOpacity onPress={() => setPicking(true)} activeOpacity={0.7} style={s.selector}>
+                <Ionicons name="bus-outline" size={18} color={ACCENT.primary} />
+                <View style={{ flex: 1 }}>
+                  <Text style={s.selectorLabel}>பயணம்</Text>
+                  <Text style={s.selectorValue} numberOfLines={1}>{selected.name}</Text>
                 </View>
-
-                <View style={s.card}>
-                  <Text style={s.formTitle}>இருக்கை கோரிக்கை</Text>
-
-                  {done ? (
-                    <View style={s.doneBox}>
-                      <Ionicons name="checkmark-circle" size={34} color="#34D399" />
-                      <Text style={s.doneText}>பதிவு அனுப்பப்பட்டது</Text>
-                      <Text style={s.doneSub}>நிர்வாகி ஒப்புதலுக்குப் பிறகு உறுதி செய்யப்படும்</Text>
-                    </View>
-                  ) : full ? (
-                    <View style={s.doneBox}>
-                      <Ionicons name="close-circle-outline" size={34} color={theme.textMuted} />
-                      <Text style={s.doneText}>இருக்கைகள் நிரம்பிவிட்டன</Text>
-                    </View>
-                  ) : (
-                    <>
-                      <Field icon="person-outline" placeholder="பெயர்" value={name} onChange={setName} theme={theme} />
-                      <Field icon="call-outline" placeholder="கைபேசி எண்" value={mobile} onChange={setMobile} theme={theme} keyboardType="number-pad" maxLength={10} />
-                      <Field icon="mail-outline" placeholder="மின்னஞ்சல் (விருப்பம்)" value={email} onChange={setEmail} theme={theme} keyboardType="email-address" />
-
-                      <TouchableOpacity onPress={submit} disabled={submitting} activeOpacity={0.8} style={s.btn}>
-                        {submitting ? <ActivityIndicator color="#FFFFFF" /> : <Text style={s.btnText}>பதிவு செய்</Text>}
-                      </TouchableOpacity>
-                    </>
-                  )}
-                </View>
-              </>
-            ) : (
-              <View style={s.center}>
-                <Ionicons name="bus-outline" size={34} color={theme.textMuted} />
-                <Text style={s.infoText}>பயணங்கள் இல்லை</Text>
-              </View>
+                <Text style={s.change}>மாற்று</Text>
+                <Ionicons name="chevron-down" size={16} color={ACCENT.primary} />
+              </TouchableOpacity>
             )}
+            {body()}
           </ScrollView>
         </KeyboardAvoidingView>
       )}
-    </View>
-  );
-}
 
-function Stat({ label, value, theme, tint }: { label: string; value: number; theme: any; tint?: string }) {
-  return (
-    <View style={{ flex: 1, alignItems: 'center', gap: 2 }}>
-      <Text style={{ ...TYPE.heading, color: tint ?? theme.text }}>{value}</Text>
-      <Text style={{ ...TYPE.caption, fontSize: 10, color: theme.textMuted }}>{label}</Text>
-    </View>
-  );
-}
-
-function Field({ icon, placeholder, value, onChange, theme, keyboardType, maxLength }: any) {
-  return (
-    <View style={{
-      flexDirection: 'row', alignItems: 'center', gap: 10,
-      backgroundColor: theme.surface, borderRadius: RADIUS.md,
-      paddingHorizontal: 14, paddingVertical: 13, marginBottom: SPACING.sm,
-    }}>
-      <Ionicons name={icon} size={17} color={theme.textMuted} />
-      <TextInput
-        style={{ flex: 1, color: theme.text, ...TYPE.body, paddingVertical: 0 }}
-        placeholder={placeholder}
-        placeholderTextColor={theme.textMuted}
-        value={value}
-        onChangeText={onChange}
-        keyboardType={keyboardType}
-        maxLength={maxLength}
-        autoCapitalize="none"
-        autoCorrect={false}
-      />
+      <Sheet visible={picking} onClose={() => setPicking(false)} theme={theme}>
+        <Text style={s.sheetTitle}>பயணத்தைத் தேர்ந்தெடுக்கவும்</Text>
+        {choices.map(c => {
+          const on = c.id === selectedId;
+          return (
+            <TouchableOpacity
+              key={c.id}
+              onPress={() => { setSelectedId(c.id); setPicking(false); }}
+              activeOpacity={0.7}
+              style={[s.option, on && s.optionOn]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={s.optionName}>{c.name}</Text>
+                <Text style={s.optionSub}>
+                  {[c.destination, formatDate(c.date ?? null), tab === 'admin' ? (c.isActive ? 'திறந்தது' : 'மூடியது') : null]
+                    .filter(Boolean).join(' · ')}
+                </Text>
+              </View>
+              {on && <Ionicons name="checkmark-circle" size={20} color={ACCENT.primary} />}
+            </TouchableOpacity>
+          );
+        })}
+      </Sheet>
     </View>
   );
 }
 
 const styles = (theme: any) => StyleSheet.create({
   root: { flex: 1, backgroundColor: theme.background },
-  content: { padding: SPACING.md, paddingBottom: SPACING.xxl, gap: SPACING.md },
-  pills: { gap: 8, paddingRight: SPACING.md },
-  pill: {
-    paddingHorizontal: 14, paddingVertical: 9, borderRadius: RADIUS.full,
-    backgroundColor: theme.surface, maxWidth: 220,
+  content: { padding: SPACING.md, paddingTop: SPACING.sm, paddingBottom: SPACING.xxl, gap: SPACING.md },
+  tabBar: {
+    flexDirection: 'row', gap: 4, marginHorizontal: SPACING.md, padding: 4,
+    borderRadius: RADIUS.md, backgroundColor: theme.surface,
   },
-  pillOn: { backgroundColor: ACCENT.primary },
-  pillText: { ...TYPE.label, color: theme.textSecondary },
-  pillTextOn: { color: '#FFFFFF' },
-
-  card: {
-    backgroundColor: theme.card, borderRadius: RADIUS.lg,
-    borderWidth: StyleSheet.hairlineWidth, borderColor: theme.border,
-    padding: SPACING.md,
+  tab: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 3, paddingVertical: 8, borderRadius: RADIUS.sm },
+  tabOn: { backgroundColor: ACCENT.primary },
+  tabText: { ...TYPE.micro, fontSize: 10.5, color: theme.textMuted },
+  tabTextOn: { color: '#FFFFFF' },
+  help: { ...TYPE.caption, color: theme.textMuted, marginHorizontal: SPACING.md + 4, marginTop: 8 },
+  selector: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    backgroundColor: theme.card, borderRadius: RADIUS.md, padding: SPACING.sm,
+    borderWidth: 1, borderColor: ACCENT.border,
   },
-  tripName: { ...TYPE.title, fontSize: 19, color: theme.text },
-  metaRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 5 },
-  metaText: { ...TYPE.caption, color: theme.textMuted, flex: 1 },
-
-  timeRow: { flexDirection: 'row', gap: SPACING.md, marginTop: SPACING.md },
-  timeBlock: { flex: 1 },
-  timeLabel: { ...TYPE.caption, fontSize: 10, color: theme.textMuted },
-  timeValue: { ...TYPE.bodyStrong, fontSize: 13, color: theme.text, marginTop: 2 },
-
-  barTrack: { height: 6, borderRadius: 3, backgroundColor: theme.surface, marginTop: SPACING.md, overflow: 'hidden' },
-  barFill: { height: 6, borderRadius: 3, backgroundColor: ACCENT.primary },
-  statRow: { flexDirection: 'row', marginTop: SPACING.md },
-
-  formTitle: { ...TYPE.heading, color: theme.text, marginBottom: SPACING.sm },
-  btn: {
-    backgroundColor: ACCENT.primary, borderRadius: RADIUS.md,
-    paddingVertical: 15, alignItems: 'center', justifyContent: 'center', minHeight: 50,
+  selectorLabel: { ...TYPE.caption, fontSize: 10, color: theme.textMuted },
+  selectorValue: { ...TYPE.bodyStrong, color: theme.text },
+  change: { ...TYPE.label, color: ACCENT.primary },
+  sheetTitle: { ...TYPE.heading, color: theme.text, marginBottom: SPACING.sm },
+  option: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, padding: SPACING.sm,
+    borderRadius: RADIUS.md, backgroundColor: theme.surface, marginBottom: 8,
   },
-  btnText: { ...TYPE.bodyStrong, color: '#FFFFFF' },
-
-  doneBox: { alignItems: 'center', gap: 6, paddingVertical: SPACING.lg },
-  doneText: { ...TYPE.bodyStrong, color: theme.text },
-  doneSub: { ...TYPE.caption, color: theme.textMuted, textAlign: 'center' },
-
+  optionOn: { borderWidth: 1.5, borderColor: ACCENT.primary },
+  optionName: { ...TYPE.bodyStrong, color: theme.text },
+  optionSub: { ...TYPE.caption, color: theme.textMuted, marginTop: 2 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: SPACING.xl, gap: 10 },
+  emptyTitle: { ...TYPE.heading, color: theme.text, textAlign: 'center' },
   infoText: { ...TYPE.label, color: theme.textSecondary, textAlign: 'center' },
   retry: { ...TYPE.bodyStrong, color: ACCENT.primary, marginTop: 4 },
 });
